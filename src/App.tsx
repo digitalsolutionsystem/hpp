@@ -23,13 +23,26 @@ import {
   CheckCircle,
   HelpCircle,
   AlertCircle,
-  Users
+  Users,
+  Database,
+  ExternalLink,
+  LogIn,
+  LogOut,
+  FileSpreadsheet
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
 import { CalculationMode, SavedCalculation } from './types';
 import { formatRupiah, calculateSellingPrice, formatDate } from './utils/formatter';
 import HPPBreakdownVisual from './components/HPPBreakdownVisual';
+import { 
+  initAuth, 
+  googleSignIn, 
+  logout, 
+  checkSpreadsheetExists, 
+  createSpreadsheet, 
+  appendCalculationToSheet 
+} from './utils/googleSheets';
 
 interface RawMaterialItem {
   id: string;
@@ -85,8 +98,18 @@ export default function App() {
   const [savedCalculations, setSavedCalculations] = useState<SavedCalculation[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // 2. Load Saved Calculations on Mount
+  // Google Sheets integration state
+  const [googleUser, setGoogleUser] = useState<any>(null);
+  const [googleToken, setGoogleToken] = useState<string | null>(null);
+  const [spreadsheetId, setSpreadsheetId] = useState<string | null>(null);
+  const [isCheckingSheet, setIsCheckingSheet] = useState<boolean>(false);
+  const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
+  const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
+  const [isSheetActive, setIsSheetActive] = useState<boolean>(false);
+
+  // 2. Load Saved Calculations on Mount & Init Google Sheets Auth
   useEffect(() => {
+    // a. Load local history
     const saved = localStorage.getItem('cogs_calculations_history');
     if (saved) {
       try {
@@ -95,7 +118,128 @@ export default function App() {
         console.error("Error reading calculation history.", e);
       }
     }
+
+    // b. Load stored spreadsheet ID
+    const savedSheetId = localStorage.getItem('herp_spreadsheet_id');
+    if (savedSheetId) {
+      setSpreadsheetId(savedSheetId);
+    }
+
+    // c. Firebase Auth State Observer
+    const unsubscribe = initAuth(
+      async (user, token) => {
+        setGoogleUser(user);
+        setGoogleToken(token);
+        
+        // Check sheet validity if we already have one saved
+        if (savedSheetId) {
+          setIsCheckingSheet(true);
+          const exists = await checkSpreadsheetExists(token, savedSheetId);
+          setIsSheetActive(exists);
+          setIsCheckingSheet(false);
+        }
+      },
+      () => {
+        setGoogleUser(null);
+        setGoogleToken(null);
+        setIsSheetActive(false);
+      }
+    );
+
+    return () => unsubscribe();
   }, []);
+
+  const handleGoogleLogin = async () => {
+    setIsLoggingIn(true);
+    try {
+      const res = await googleSignIn();
+      if (res) {
+        setGoogleUser(res.user);
+        setGoogleToken(res.accessToken);
+        triggerToast("Akun Google berhasil dihubungkan!");
+
+        const savedSheetId = localStorage.getItem('herp_spreadsheet_id');
+        if (savedSheetId) {
+          setIsCheckingSheet(true);
+          const exists = await checkSpreadsheetExists(res.accessToken, savedSheetId);
+          setIsSheetActive(exists);
+          setIsCheckingSheet(false);
+        }
+      }
+    } catch (e) {
+      console.error("Google login failed:", e);
+      triggerToast("Gagal masuk dengan Google.");
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleGoogleLogout = async () => {
+    if (window.confirm("Apakah Anda yakin ingin memutuskan sambungan Google Sheets?")) {
+      try {
+        await logout();
+        setGoogleUser(null);
+        setGoogleToken(null);
+        setIsSheetActive(false);
+        triggerToast("Akun Google berhasil diputuskan.");
+      } catch (e) {
+        console.error("Google logout failed:", e);
+      }
+    }
+  };
+
+  const handleCreateNewSpreadsheet = async () => {
+    if (!googleToken) {
+      triggerToast("Silakan masuk dengan Google terlebih dahulu.");
+      return;
+    }
+
+    setIsCheckingSheet(true);
+    try {
+      const newSheetId = await createSpreadsheet(googleToken);
+      setSpreadsheetId(newSheetId);
+      setIsSheetActive(true);
+      localStorage.setItem('herp_spreadsheet_id', newSheetId);
+      triggerToast("Spreadsheet Baru 'H-ERP Kalkulator HPP Data' berhasil dibuat!");
+    } catch (e) {
+      console.error("Failed to create spreadsheet:", e);
+      triggerToast("Gagal membuat Spreadsheet Baru.");
+    } finally {
+      setIsCheckingSheet(false);
+    }
+  };
+
+  const handleSyncAllHistory = async () => {
+    if (!googleToken || !spreadsheetId || !isSheetActive) {
+      triggerToast("Google Sheet belum aktif atau tersambung.");
+      return;
+    }
+
+    if (savedCalculations.length === 0) {
+      triggerToast("Tidak ada riwayat kalkulasi untuk disinkronisasi.");
+      return;
+    }
+
+    if (!window.confirm(`Apakah Anda yakin ingin mengunggah ${savedCalculations.length} data riwayat ke Google Spreadsheet?`)) {
+      return;
+    }
+
+    setIsSyncingHistory(true);
+    let successCount = 0;
+    try {
+      const listToSync = [...savedCalculations].reverse(); // oldest first
+      for (const calc of listToSync) {
+        await appendCalculationToSheet(googleToken, spreadsheetId, calc);
+        successCount++;
+      }
+      triggerToast(`✓ Berhasil menyinkronkan ${successCount} riwayat ke Google Spreadsheet!`);
+    } catch (e) {
+      console.error("Partial sync failed:", e);
+      triggerToast(`Sinkronisasi terhenti. Berhasil mengunggah ${successCount} data.`);
+    } finally {
+      setIsSyncingHistory(false);
+    }
+  };
 
   // Show Toast Toast
   const triggerToast = (msg: string) => {
@@ -182,7 +326,7 @@ export default function App() {
   ]);
 
   // Handle saving the calculation 
-  const handleSaveCalculation = (e: React.FormEvent) => {
+  const handleSaveCalculation = async (e: React.FormEvent) => {
     e.preventDefault();
     const finalName = productName.trim() || 'Produk Baru';
 
@@ -212,7 +356,19 @@ export default function App() {
     setSavedCalculations(updated);
     localStorage.setItem('cogs_calculations_history', JSON.stringify(updated));
     setProductName('');
-    triggerToast(`Harga Jual untuk "${finalName}" berhasil disimpan ke riwayat.`);
+
+    // Google Sheets Auto-append sync if connected
+    if (googleToken && spreadsheetId && isSheetActive) {
+      try {
+        await appendCalculationToSheet(googleToken, spreadsheetId, newCalculation);
+        triggerToast(`"${finalName}" berhasil disimpan & diunggah otomatis ke Google Sheets.`);
+      } catch (sheetsErr) {
+        console.error("Google Sheets automatic sync failed:", sheetsErr);
+        triggerToast(`"${finalName}" disimpan lokal, tapi gagal sinkronisasi ke Google Sheets.`);
+      }
+    } else {
+      triggerToast(`Harga Jual untuk "${finalName}" berhasil disimpan ke riwayat lokal.`);
+    }
   };
 
   // Delete individual item from history
@@ -1776,6 +1932,126 @@ export default function App() {
             profitPerUnit={computedValues.profitPerUnit}
             isPricingStrategyEnabled={computedValues.isPricingStrategyEnabled}
           />
+
+          {/* Google Sheets Hub Card */}
+          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
+                  <Database className="w-4.5 h-4.5 text-emerald-600" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">Google Sheets Sync</h3>
+                  <p className="text-[10px] text-slate-400 font-medium animate-pulse-slow">Pencatatan real-time otomatis</p>
+                </div>
+              </div>
+              <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider ${
+                googleUser && isSheetActive 
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' 
+                  : googleUser 
+                  ? 'bg-amber-50 text-amber-700 border border-amber-100'
+                  : 'bg-slate-100 text-slate-500'
+              }`}>
+                {googleUser && isSheetActive ? 'SINKRON' : googleUser ? 'MENUNGGU SYNC' : 'MATI'}
+              </span>
+            </div>
+
+            {!googleUser ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Hubungkan H-ERP dengan Google Sheets Anda untuk melakukan pencatatan rincian HPP, audit harga, dan backup data secara real-time.
+                </p>
+                <button
+                  onClick={handleGoogleLogin}
+                  disabled={isLoggingIn}
+                  className="w-full py-2.5 bg-slate-900 text-white font-extrabold rounded-lg text-xs tracking-wide uppercase shadow-md hover:bg-slate-800 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                >
+                  <LogIn className="w-4 h-4" />
+                  {isLoggingIn ? 'Menghubungkan...' : 'Hubungkan Google Sheets'}
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {/* Account Details */}
+                <div className="flex items-center justify-between bg-slate-50 p-2.5 rounded-lg border border-slate-100">
+                  <div className="flex items-center gap-2">
+                    {googleUser.photoURL ? (
+                      <img src={googleUser.photoURL} alt="User Avatar" className="w-7 h-7 rounded-full border border-slate-200" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="w-7 h-7 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center text-xs font-bold">
+                        {googleUser.email?.slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="truncate max-w-[180px]">
+                      <p className="text-xs font-bold text-slate-800 truncate">{googleUser.displayName || 'Akun Google'}</p>
+                      <p className="text-[10px] text-slate-400 truncate font-mono">{googleUser.email}</p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleGoogleLogout}
+                    className="text-[10px] font-bold text-red-500 hover:text-red-700 bg-red-50 hover:bg-red-100/70 px-2 py-1 rounded-md transition-all cursor-pointer"
+                  >
+                    Logout
+                  </button>
+                </div>
+
+                {/* Spreadsheet Info */}
+                {isCheckingSheet ? (
+                  <div className="flex items-center justify-center py-3 text-xs text-slate-400 gap-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
+                    Menghubungi Google Drive...
+                  </div>
+                ) : isSheetActive && spreadsheetId ? (
+                  <div className="space-y-2">
+                    <div className="p-3 bg-emerald-50/50 hover:bg-emerald-50 border border-emerald-100 rounded-lg text-xs text-slate-700 leading-relaxed space-y-2 transition-all">
+                      <div className="flex items-center justify-between">
+                        <span className="font-extrabold text-emerald-800 flex items-center gap-1">
+                          <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                          Spreadsheet Aktif
+                        </span>
+                        <a
+                          href={`https://docs.google.com/spreadsheets/d/${spreadsheetId}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-bold text-indigo-600 hover:underline flex items-center gap-0.5"
+                        >
+                          Buka Sheet
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Setiap kali Anda menekan <strong className="font-semibold text-slate-600">"Simpan Hasil"</strong>, rincian biaya HPP langsung diunggah otomatis ke spreadsheet <code className="bg-white px-1 py-0.5 border border-slate-150 rounded font-mono text-[9px] font-semibold text-emerald-800">H-ERP Kalkulator HPP Data</code>.
+                      </p>
+                    </div>
+
+                    <button
+                      onClick={handleSyncAllHistory}
+                      disabled={isSyncingHistory || savedCalculations.length === 0}
+                      className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-755 text-slate-700 font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingHistory ? 'animate-spin' : ''}`} />
+                      {isSyncingHistory ? 'Menyinkronkan...' : `Sinkron Semua Riwayat (${savedCalculations.length})`}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3 bg-amber-50/45 p-3.5 border border-dashed border-amber-200 rounded-lg text-center">
+                    <AlertCircle className="w-5 h-5 text-amber-600 mx-auto" />
+                    <p className="text-xs text-slate-600 font-medium">
+                      Workbook spreadsheet HPP belum dibentuk di Drive Anda.
+                    </p>
+                    <button
+                      onClick={handleCreateNewSpreadsheet}
+                      disabled={isCheckingSheet}
+                      className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm active:scale-[0.99]"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Buat Spreadsheet Baru
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Log / History Section */}
           <div id="riwayat" className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
