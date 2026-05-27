@@ -1,0 +1,6 @@
+{
+  "name": "H-ERP",
+  "description": "Kalkulator Harga Pokok Penjualan (HPP) profesional untuk UMKM dan bisnis. Hitung biaya produksi, margin keuntungan, dan strategi harga jual secara akurat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
